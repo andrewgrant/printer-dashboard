@@ -223,6 +223,83 @@ export class Repo {
     })();
   }
 
+  /**
+   * Page-counter increases computed in SQLite, so long windows need no raw export.
+   * A drop in a counter is counted as a reset and adds no pages. An increase is
+   * attributed to the period of the later reading, in the given IANA time zone.
+   */
+  pageUsage(query: HistoryQuery, bucket: UsageBucket, timeZone: string) {
+    return this.db.transaction(() => {
+      const printers = query.printerIds.map((id) => this.getPrinter(id, true));
+      const missingPrinterIds = query.printerIds.filter((_, i) => !printers[i]);
+      if (missingPrinterIds.length) return { missingPrinterIds };
+      const label = periodLabeler(bucket, timeZone);
+      const conditions = [`printer_id IN (${query.printerIds.map(() => '?').join(',')})`];
+      const args: (string | number)[] = [...query.printerIds];
+      if (query.from !== undefined) { conditions.push('taken_at >= ?'); args.push(query.from); }
+      if (query.to !== undefined) { conditions.push('taken_at < ?'); args.push(query.to); }
+      const where = conditions.join(' AND ');
+      const result = (printers as PrinterRow[]).map((printer) => ({
+        printerId: printer.id,
+        name: printer.name,
+        model: printer.model,
+        archivedAt: printer.archivedAt,
+        counters: {} as Record<UsageCounter, CounterUsage>,
+      }));
+      const byId = new Map(result.map((r) => [r.printerId, r]));
+      for (const r of result) {
+        for (const [counter] of USAGE_COLUMNS) r.counters[counter] = { pages: null, resets: 0, observations: 0, firstAt: null, lastAt: null };
+      }
+      // One ordered pass over all three counters: about a second for a year of one-minute readings.
+      type Period = { period: string; pages: number; resets: number };
+      const previous = new Map<string, Array<number | null>>();
+      const recordedPeriods = new Map<string, Map<string, Period>>();
+      const rows = this.db.prepare(
+        `SELECT printer_id, taken_at, ${USAGE_COLUMNS.map(([, column]) => column).join(', ')}
+         FROM snapshots WHERE ${where} ORDER BY printer_id, taken_at, id`,
+      ).raw().iterate(...args) as IterableIterator<Array<string | number | null>>;
+      for (const [printerId, takenAt, ...values] of rows as Iterable<[string, number, ...Array<number | null>]>) {
+        const printer = byId.get(printerId)!;
+        const last = previous.get(printerId) ?? USAGE_COLUMNS.map(() => null);
+        previous.set(printerId, last);
+        USAGE_COLUMNS.forEach(([counter], i) => {
+          const value = values[i] ?? null;
+          if (value === null) return;
+          const before = last[i] ?? null;
+          last[i] = value;
+          const usage = printer.counters[counter];
+          usage.firstAt ??= takenAt;
+          usage.lastAt = takenAt;
+          usage.observations++;
+          if (before === null) return;
+          usage.pages = (usage.pages ?? 0) + (value > before ? value - before : 0);
+          if (value < before) usage.resets++;
+          if (!label || value === before) return;
+          const period = label(takenAt);
+          const key = `${printerId}/${counter}`;
+          const periods = recordedPeriods.get(key) ?? new Map<string, Period>();
+          recordedPeriods.set(key, periods);
+          const entry = periods.get(period) ?? { period, pages: 0, resets: 0 };
+          periods.set(period, entry);
+          if (value < before) entry.resets++;
+          else entry.pages += value - before;
+        });
+      }
+      if (label) {
+        for (const r of result) {
+          for (const [counter] of USAGE_COLUMNS) {
+            const usage = r.counters[counter];
+            if (usage.firstAt === null || usage.lastAt === null) continue;
+            const recorded = recordedPeriods.get(`${r.printerId}/${counter}`);
+            usage.periods = periodRange(label, usage.firstAt, usage.lastAt)
+              .map((period) => recorded?.get(period) ?? { period, pages: 0, resets: 0 });
+          }
+        }
+      }
+      return { printers: result };
+    })();
+  }
+
   insertSnapshot(printerId: string, snap: PrinterSnapshot): SnapshotRow {
     const info = this.db
       .prepare(
@@ -288,6 +365,47 @@ export interface HistoryQuery {
   printerIds: string[];
   from?: number;
   to?: number;
+}
+
+export type UsageBucket = 'none' | 'day' | 'month';
+export type UsageCounter = 'pageCount' | 'pageCountMono' | 'pageCountColor';
+
+export interface CounterUsage {
+  /** Total observed increase; null until there are two readings. */
+  pages: number | null;
+  resets: number;
+  observations: number;
+  firstAt: number | null;
+  lastAt: number | null;
+  /** Every period from the first to the last reading, including periods with no pages. */
+  periods?: Array<{ period: string; pages: number; resets: number }>;
+}
+
+const USAGE_COLUMNS: Array<[UsageCounter, string]> = [
+  ['pageCount', 'page_count'],
+  ['pageCountMono', 'page_count_mono'],
+  ['pageCountColor', 'page_count_color'],
+];
+
+/** Returns a function giving YYYY-MM-DD or YYYY-MM in timeZone, or null for no buckets. */
+function periodLabeler(bucket: UsageBucket, timeZone: string): ((time: number) => string) | null {
+  if (bucket === 'none') return null;
+  const format = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+  return (time) => {
+    const parts = Object.fromEntries(format.formatToParts(time).map((p) => [p.type, p.value]));
+    return bucket === 'day' ? `${parts.year}-${parts.month}-${parts.day}` : `${parts.year}-${parts.month}`;
+  };
+}
+
+/** Labels for every period touched between first and last, in order. Six-hour steps cover DST shifts. */
+function periodRange(label: (time: number) => string, first: number, last: number): string[] {
+  const labels: string[] = [];
+  for (let time = first; ; time = Math.min(time + 6 * 3600000, last)) {
+    const current = label(time);
+    if (labels.at(-1) !== current) labels.push(current);
+    if (time >= last) break;
+  }
+  return labels;
 }
 
 export interface HistoryPosition {

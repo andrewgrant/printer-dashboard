@@ -81,6 +81,25 @@ curl -X POST http://localhost:3101/api/printers/export \\
   },
   {
     method: 'POST',
+    path: '/api/printers/usage',
+    summary: 'Summarize page-counter increases for selected active or archived printers over any window, optionally by local day or month. Computed on the server, so a year of readings needs one request.',
+    params: [
+      { name: 'printerIds', where: 'body', type: 'string[]', notes: '1–100 IDs from GET /api/printers?includeArchived=true. Duplicates are collapsed.' },
+      { name: 'from / to', where: 'body', type: 'number?', notes: 'Optional Unix milliseconds, from inclusive and to exclusive; from must be less than to. Omit for all history.' },
+      { name: 'bucket', where: 'body', type: "'none' | 'day' | 'month'", notes: 'Default none. day or month adds periods: every period from the first to the last reading, including periods with no pages.' },
+      { name: 'timeZone', where: 'body', type: 'string?', notes: 'IANA zone for day and month boundaries, such as America/New_York. Default UTC.' },
+    ],
+    responses: [
+      { code: 200, notes: '{ from, to, bucket, timeZone, printers: [{ printerId, name, model, archivedAt, counters }] }. counters has pageCount, pageCountMono and pageCountColor, each { pages, resets, observations, firstAt, lastAt, periods? }. pages is the sum of increases between consecutive non-null readings and is null with fewer than two readings. A drop is counted in resets and adds no pages. Increases belong to the period of the later reading.' },
+      { code: 400, notes: 'Invalid request, window, bucket, or time zone' },
+      { code: 404, notes: '{ error, missingPrinterIds }; unknown IDs fail the entire request' },
+    ],
+    example: `curl -X POST http://localhost:3101/api/printers/usage \\
+  -H 'content-type: application/json' \\
+  -d '{"printerIds":["printer-id-1"],"bucket":"month","timeZone":"America/New_York"}'`,
+  },
+  {
+    method: 'POST',
     path: '/api/printers',
     summary: 'Manually add a printer by IP, or restore an archived printer at the same IP with its existing ID and history. Runs adapter detection before accepting.',
     params: [

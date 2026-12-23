@@ -32,7 +32,37 @@ const requestSchema = z.union([
   z.object({ cursor: z.string().min(1).max(32768), limit: limitSchema }).strict(),
 ]);
 
+const validTimeZone = (zone: string) => {
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+};
+const usageSchema = z.object({
+  printerIds: z.array(z.string().trim().min(1).max(100)).min(1).max(100),
+  from: timestamp.optional(),
+  to: timestamp.optional(),
+  bucket: z.enum(['none', 'day', 'month']).default('none'),
+  timeZone: z.string().min(1).max(64).refine(validTimeZone).default('UTC'),
+}).strict().refine((query) => query.from === undefined || query.to === undefined || query.from < query.to);
+
 export function historyRoutes(app: FastifyInstance, repo: Repo): void {
+  app.post('/api/printers/usage', async (req, reply) => {
+    const parsed = usageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Provide printerIds (1–100 IDs), optional from/to timestamps with from < to, optional bucket (none, day or month) and optional IANA timeZone.' });
+    }
+    const { printerIds, from, to, bucket, timeZone } = parsed.data;
+    const result = repo.pageUsage({ printerIds: [...new Set(printerIds)], from, to }, bucket, timeZone);
+    if ('missingPrinterIds' in result) {
+      return reply.code(404).send({ error: 'printer not found', missingPrinterIds: result.missingPrinterIds });
+    }
+    return { from: from ?? null, to: to ?? null, bucket, timeZone, ...result };
+  });
+
+
   app.post('/api/printers/export', async (req, reply) => {
     const parsed = requestSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Provide printerIds (1–100 IDs), optional from/to timestamps and limit (1–1000), or cursor and optional limit.' });

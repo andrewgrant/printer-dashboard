@@ -13,6 +13,7 @@ and a REST API.
   - **IPP** — covers printers that speak nothing else (e.g. Canon SELPHY)
 - Persists all readings and detected cartridge replacements to SQLite indefinitely
 - Exports complete history for one or more printers using resumable pagination
+- Summarizes page counts over any window, by local day or month, in one request
 - Archiving a printer stops monitoring while preserving its identity and history
 
 ## Stack
@@ -108,6 +109,7 @@ Retention depends on keeping the database files/host directory; disk use grows w
 | `GET` | `/api/printers/:id` | Single printer |
 | `GET` | `/api/printers/:id/snapshots?limit=N` | Snapshot history |
 | `POST` | `/api/printers/export` | Paginated full export for selected printers, including archived printers |
+| `POST` | `/api/printers/usage` | Page-count totals for any window, optionally by local day or month |
 | `POST` | `/api/printers` | Manually add `{ ip, name?, community? }` |
 | `POST` | `/api/printers/:id/poll` | Force a poll |
 | `DELETE` | `/api/printers/:id` | Archive and stop monitoring; preserve all history |
@@ -166,6 +168,24 @@ Invalid bodies, filters, limits, or cursors return `400`.
 
 The older `GET /api/printers/:id/snapshots` endpoint remains compatible (newest
 50 by default, maximum 500); use the export endpoint for complete history.
+
+## Summarizing page usage
+
+`POST /api/printers/usage` totals page-counter increases on the server, so long
+windows don't need a full export. Send `printerIds` (1–100), optional `from`/`to`
+Unix milliseconds (from inclusive, to exclusive), optional `bucket` (`none`, `day`
+or `month`, default `none`) and optional IANA `timeZone` (default `UTC`):
+
+```json
+{"printerIds": ["printer-id-1"], "from": 1767225600000, "bucket": "month", "timeZone": "America/New_York"}
+```
+
+Each printer has `counters.pageCount`, `pageCountMono` and `pageCountColor`, each
+`{ pages, resets, observations, firstAt, lastAt, periods? }`. `pages` sums increases
+between consecutive non-null readings and is `null` with fewer than two readings.
+A drop counts as a reset and adds no pages. With a bucket, `periods` lists every
+day or month from the first to the last reading, including ones with no pages;
+an increase belongs to the period of the later reading.
 
 ## Adapter precedence
 

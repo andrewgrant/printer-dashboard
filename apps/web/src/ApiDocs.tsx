@@ -100,6 +100,25 @@ curl -X POST http://localhost:3101/api/printers/export \\
   },
   {
     method: 'POST',
+    path: '/api/printers/supplies',
+    summary: 'Summarize supply levels and cartridge changes, including pages printed per cartridge, for selected active or archived printers over any window. Computed on the server, so a year of readings needs one request.',
+    params: [
+      { name: 'printerIds', where: 'body', type: 'string[]', notes: '1–100 IDs from GET /api/printers?includeArchived=true. Duplicates are collapsed.' },
+      { name: 'from / to', where: 'body', type: 'number?', notes: 'Optional Unix milliseconds, from inclusive and to exclusive; from must be less than to. Omit for all history.' },
+      { name: 'bucket', where: 'body', type: "'none' | 'day' | 'month'", notes: "Default none. day or month adds periods to each supply: every period from the printer's first to last reading in the window. Periods without readings carry the last known level forward; levels are null before a supply first appears." },
+      { name: 'timeZone', where: 'body', type: 'string?', notes: 'IANA zone for day and month boundaries, such as America/New_York. Default UTC.' },
+    ],
+    responses: [
+      { code: 200, notes: '{ from, to, bucket, timeZone, printers: [{ printerId, name, model, archivedAt, observations, firstAt, lastAt, supplies, changes }] }. supplies are { label, colorant, firstPercent, latestPercent, lowestPercent, readingAt, periods? } with periods of { period, lastPercent, minPercent }. changes are { supplyLabel, changedAt, pageCountAtChange, pagesSincePreviousChange, daysSincePreviousChange }, oldest first; the previous change may be before the window.' },
+      { code: 400, notes: 'Invalid request, window, bucket, or time zone' },
+      { code: 404, notes: '{ error, missingPrinterIds }; unknown IDs fail the entire request' },
+    ],
+    example: `curl -X POST http://localhost:3101/api/printers/supplies \\
+  -H 'content-type: application/json' \\
+  -d '{"printerIds":["printer-id-1"],"bucket":"month","timeZone":"America/New_York"}'`,
+  },
+  {
+    method: 'POST',
     path: '/api/printers',
     summary: 'Manually add a printer by IP, or restore an archived printer at the same IP with its existing ID and history. Runs adapter detection before accepting.',
     params: [

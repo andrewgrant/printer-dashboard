@@ -1,6 +1,7 @@
 import Database, { type Database as BetterDb } from 'better-sqlite3';
 import { mkdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { parseSupplyLevels, PrinterSupplyTracker, type SupplySwap } from './supplies.js';
 import type { AdapterName, PrinterSnapshot, PrinterStatus, Supply } from './types.js';
 
 export interface PrinterRow {
@@ -72,6 +73,19 @@ CREATE TABLE IF NOT EXISTS supply_events (
   page_count_at_change  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_supply_events_printer ON supply_events(printer_id, changed_at DESC);
+
+-- Cartridge swaps. supply_events is the legacy record and is no longer written.
+CREATE TABLE IF NOT EXISTS supply_changes (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  printer_id            TEXT NOT NULL REFERENCES printers(id) ON DELETE CASCADE,
+  supply_key            TEXT NOT NULL,
+  changed_at            INTEGER NOT NULL,
+  page_count_at_change  INTEGER,
+  level_before          INTEGER NOT NULL,
+  level_after           INTEGER NOT NULL,
+  detected_at           INTEGER NOT NULL,
+  UNIQUE (printer_id, supply_key, changed_at)
+);
 `;
 
 export function openDb(path: string): BetterDb {
@@ -315,22 +329,61 @@ export class Repo {
       const window: number[] = [];
       if (query.from !== undefined) { conditions.push('taken_at >= ?'); window.push(query.from); }
       if (query.to !== undefined) { conditions.push('taken_at < ?'); window.push(query.to); }
-      const snapshots = this.db.prepare(
-        `SELECT taken_at, supplies_json FROM snapshots WHERE ${conditions.join(' AND ')} ORDER BY taken_at, id`,
+      const snapshots = (ledmOnly: boolean) => this.db.prepare(
+        `SELECT taken_at, supplies_json FROM snapshots WHERE ${conditions.join(' AND ')}${ledmOnly ? ` AND ${HAS_LEDM}` : ''} ORDER BY taken_at, id`,
       ).raw();
       const events = this.db.prepare(
-        'SELECT supply_label, changed_at, page_count_at_change FROM supply_events WHERE printer_id = ? ORDER BY changed_at, id',
+        `SELECT supply_key, changed_at, page_count_at_change, level_before, level_after
+         FROM supply_changes WHERE printer_id = ? ORDER BY changed_at, id`,
       ).raw();
       const result = (printers as PrinterRow[]).map((printer) => ({
         printerId: printer.id,
         name: printer.name,
         model: printer.model,
         archivedAt: printer.archivedAt,
-        ...summarizeSupplies(snapshots.iterate(printer.id, ...window) as Iterable<[number, string]>, label),
-        changes: supplyChanges(events.all(printer.id) as Array<[string, number, number | null]>, query),
+        ...summarizeSupplies(
+          snapshots(this.usesLedm(printer.id)).iterate(printer.id, ...window) as Iterable<[number, string]>, label),
+        changes: supplyChanges(events.all(printer.id) as ChangeRow[], query),
       }));
       return { printers: result };
     })();
+  }
+
+  /** Whether any stored reading of this printer came through LEDM. */
+  usesLedm(printerId: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM snapshots WHERE printer_id = ? AND ${HAS_LEDM} LIMIT 1`).get(printerId) !== undefined;
+  }
+
+  hasSupplyChanges(printerId: string): boolean {
+    return this.db.prepare('SELECT 1 FROM supply_changes WHERE printer_id = ? LIMIT 1').get(printerId) !== undefined;
+  }
+
+  /**
+   * Runs swap detection over a printer's whole history and stores any swap not yet
+   * recorded. The returned tracker carries on from the last reading.
+   */
+  replaySupplies(printerId: string): { tracker: PrinterSupplyTracker; inserted: SupplySwap[] } {
+    const tracker = new PrinterSupplyTracker(this.usesLedm(printerId));
+    const rows = this.db.prepare(
+      `SELECT taken_at, page_count, supplies_json FROM snapshots
+       WHERE printer_id = ?${tracker.ledmOnly ? ` AND ${HAS_LEDM}` : ''} ORDER BY taken_at, id`,
+    ).raw().iterate(printerId) as Iterable<[number, number | null, string]>;
+    const swaps: SupplySwap[] = [];
+    for (const [takenAt, pageCount, json] of rows) swaps.push(...tracker.push(takenAt, pageCount, json));
+    return { tracker, inserted: this.insertSupplyChanges(printerId, swaps) };
+  }
+
+  /** Returns the swaps that were new. */
+  insertSupplyChanges(printerId: string, swaps: SupplySwap[], detectedAt = Date.now()): SupplySwap[] {
+    if (!swaps.length) return [];
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO supply_changes
+         (printer_id, supply_key, changed_at, page_count_at_change, level_before, level_after, detected_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    return this.db.transaction(() => swaps.filter((s) => insert.run(
+      printerId, s.supplyKey, s.changedAt, s.pageCountAtChange, s.levelBefore, s.levelAfter, detectedAt,
+    ).changes > 0))();
   }
 
   insertSnapshot(printerId: string, snap: PrinterSnapshot): SnapshotRow {
@@ -414,6 +467,11 @@ export interface CounterUsage {
   periods?: Array<{ period: string; pages: number; resets: number }>;
 }
 
+/** SQL test for a snapshot that LEDM contributed to. */
+const HAS_LEDM = `instr(sources_json, '"ledm"') > 0`;
+
+type ChangeRow = [string, number, number | null, number, number];
+
 const USAGE_COLUMNS: Array<[UsageCounter, string]> = [
   ['pageCount', 'page_count'],
   ['pageCountMono', 'page_count_mono'],
@@ -459,15 +517,8 @@ export interface SupplyChange {
   pageCountAtChange: number | null;
   pagesSincePreviousChange: number | null;
   daysSincePreviousChange: number | null;
-}
-
-function parseSupplyLevels(json: string): Array<{ label: string; colorant: string; level: number }> {
-  const supplies: unknown = JSON.parse(json);
-  if (!Array.isArray(supplies)) return [];
-  return (supplies as Array<Partial<Supply> | null>).flatMap((s) =>
-    s && typeof s.label === 'string' && s.label && typeof s.levelPercent === 'number' && Number.isFinite(s.levelPercent)
-      ? [{ label: s.label, colorant: s.colorant ?? 'other', level: s.levelPercent }]
-      : []);
+  levelBefore: number;
+  levelAfter: number;
 }
 
 /** The first instant after time that has a different label. No day or month is shorter than the step. */
@@ -503,7 +554,7 @@ function summarizeSupplies(rows: Iterable<[number, string]>, label: ((time: numb
   let periodEnd = 0;
 
   const markRead = () => {
-    for (const s of current) supplies.get(s.label)!.readingAt = lastAt!;
+    for (const s of current) supplies.get(s.key)!.readingAt = lastAt!;
   };
   const closePeriod = () => {
     periodLabels.push(period);
@@ -537,7 +588,7 @@ function summarizeSupplies(rows: Iterable<[number, string]>, label: ((time: numb
     if (changed || newPeriod) {
       markRead();
       current = parsed;
-      for (const { label: name, colorant, level } of parsed) {
+      for (const { key: name, colorant, level } of parsed) {
         let s = supplies.get(name);
         if (!s) {
           s = { label: name, colorant, firstPercent: level, latestPercent: level, lowestPercent: level, readingAt: takenAt, periodMin: null };
@@ -565,19 +616,22 @@ function summarizeSupplies(rows: Iterable<[number, string]>, label: ((time: numb
 }
 
 /** Events must be all of one printer's history, oldest first, so intervals can start before the window. */
-function supplyChanges(events: Array<[string, number, number | null]>, { from, to }: HistoryQuery): SupplyChange[] {
+function supplyChanges(events: ChangeRow[], { from, to }: HistoryQuery): SupplyChange[] {
   const previous = new Map<string, { changedAt: number; pageCount: number | null }>();
   const changes: SupplyChange[] = [];
-  for (const [supplyLabel, changedAt, pageCount] of events) {
+  for (const [supplyLabel, changedAt, pageCount, levelBefore, levelAfter] of events) {
     const before = previous.get(supplyLabel);
     previous.set(supplyLabel, { changedAt, pageCount });
     if ((from !== undefined && changedAt < from) || (to !== undefined && changedAt >= to)) continue;
+    const pages = pageCount === null || before?.pageCount == null ? null : pageCount - before.pageCount;
     changes.push({
       supplyLabel,
       changedAt,
       pageCountAtChange: pageCount,
-      pagesSincePreviousChange: pageCount === null || before?.pageCount == null ? null : pageCount - before.pageCount,
+      pagesSincePreviousChange: pages !== null && pages < 0 ? null : pages,
       daysSincePreviousChange: before ? Math.round((changedAt - before.changedAt) / 8640000) / 10 : null,
+      levelBefore,
+      levelAfter,
     });
   }
   return changes;

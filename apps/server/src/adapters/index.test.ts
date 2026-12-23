@@ -107,4 +107,20 @@ describe('mergePartials', () => {
     expect(merged.supplies[0]!.levelPercent).toBe(50);
     expect(merged.model).toBe('ENVY');
   });
+
+  it('drops supplies rather than falling back when a higher configured adapter failed', () => {
+    const snmp: PartialSnapshot = {
+      adapter: 'snmp', ok: true, status: 'online', pageCount: 10,
+      supplies: [{ colorant: 'black', label: 'black ink', levelPercent: 0, state: 'empty' }],
+    };
+    const ledmFail: PartialSnapshot = { adapter: 'ledm', ok: false, error: 'timeout' };
+    const merged = mergePartials([snmp, ledmFail], ['snmp', 'ledm']);
+    expect(merged.supplies).toEqual([]);
+    expect(merged.pageCount).toBe(10);
+    expect(merged.status).toBe('online');
+    expect(merged.sources).toEqual(['snmp']);
+    // Not configured, or the failed adapter is a lower one: keep them.
+    expect(mergePartials([snmp, ledmFail], ['snmp']).supplies).toHaveLength(1);
+    expect(mergePartials([snmp, { adapter: 'ipp', ok: false }], ['snmp', 'ipp']).supplies).toHaveLength(1);
+  });
 });

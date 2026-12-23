@@ -1,48 +1,10 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { openDb, Repo } from './db.js';
-import { Poller, detectSupplyChanges } from './poller.js';
+import { Poller } from './poller.js';
 import type { PrinterSnapshot, Supply, AdapterOpts } from './types.js';
 import { DEFAULT_ADAPTER_OPTS } from './types.js';
 
 const silent = { info: () => {}, warn: () => {}, error: () => {} };
-
-describe('detectSupplyChanges', () => {
-  const s = (label: string, levelPercent: number): Supply => ({
-    colorant: 'other',
-    label,
-    levelPercent,
-    state: 'ok',
-  });
-
-  it('detects a cartridge swap when a supply jumps up by ≥ 20 points', () => {
-    const prev = [s('Black', 5), s('Cyan', 50)];
-    const next = [s('Black', 95), s('Cyan', 45)];
-    const changes = detectSupplyChanges(prev, next);
-    expect(changes).toHaveLength(1);
-    expect(changes[0]!.label).toBe('Black');
-  });
-
-  it('does not fire on small fluctuations', () => {
-    const prev = [s('Black', 50)];
-    const next = [s('Black', 55)];
-    expect(detectSupplyChanges(prev, next)).toEqual([]);
-  });
-
-  it('ignores null levels on either side', () => {
-    expect(detectSupplyChanges([s('Ribbon', 50)], [{ ...s('Ribbon', 0), levelPercent: null }])).toEqual([]);
-    expect(detectSupplyChanges([{ ...s('Ribbon', 0), levelPercent: null }], [s('Ribbon', 80)])).toEqual([]);
-  });
-
-  it('ignores labels that did not exist previously', () => {
-    expect(detectSupplyChanges([], [s('Magenta', 100)])).toEqual([]);
-  });
-
-  it('fires on exactly the threshold', () => {
-    const prev = [s('Yellow', 10)];
-    const next = [s('Yellow', 30)];
-    expect(detectSupplyChanges(prev, next)).toHaveLength(1);
-  });
-});
 
 describe('Poller.pollOne', () => {
   let repo: Repo;
@@ -54,6 +16,11 @@ describe('Poller.pollOne', () => {
     repo = new Repo(db);
     fakeNow = 1_000_000;
   });
+
+  const changes = () => {
+    const result = repo.supplyHistory({ printerIds: ['p1'] }, 'none', 'UTC');
+    return result.printers![0]!.changes;
+  };
 
   const makeSnapshot = (supplies: Supply[], pageCount: number): PrinterSnapshot => ({
     takenAt: fakeNow,
@@ -103,7 +70,7 @@ describe('Poller.pollOne', () => {
     expect(latest.supplies[0]!.levelPercent).toBe(80);
   });
 
-  it('writes a supply_event when a cartridge is replaced', async () => {
+  it('records a swap once the next reading confirms it', async () => {
     const printer = repo.insertPrinter({
       id: 'p1',
       ip: '1.2.3.4',
@@ -137,11 +104,47 @@ describe('Poller.pollOne', () => {
       120,
     );
     await poller.pollOne(printer.id);
+    expect(changes()).toEqual([]); // not confirmed yet
 
-    const ev = repo.getLatestSupplyEvent(printer.id, 'Black');
-    expect(ev).not.toBeNull();
-    expect(ev!.changedAt).toBe(2_000_000);
-    expect(ev!.pageCountAtChange).toBe(120);
+    fakeNow = 3_000_000;
+    await poller.pollOne(printer.id);
+    expect(changes()).toMatchObject([{ supplyLabel: 'Black', changedAt: 2_000_000, pageCountAtChange: 120, levelBefore: 5, levelAfter: 100 }]);
+
+    fakeNow = 4_000_000;
+    await poller.pollOne(printer.id);
+    expect(changes()).toHaveLength(1);
+    // The legacy table is no longer written.
+    expect(repo.getLatestSupplyEvent(printer.id, 'Black')).toBeNull();
+  });
+
+  it('carries on across a restart, dropping SNMP fallback readings of an LEDM printer', async () => {
+    repo.insertPrinter({ id: 'p1', ip: '1.2.3.4', name: null, model: null, source: 'manual', community: 'public', adapters: ['snmp', 'ledm'] });
+    let level = 5;
+    let sources: PrinterSnapshot['sources'] = ['snmp', 'ledm'];
+    const start = () => new Poller({
+      repo, opts, pollIntervalMs: 60_000, discoveryIntervalMs: 300_000, logger: silent, now: () => fakeNow,
+      runAdapters: async () => ({
+        snapshot: { ...makeSnapshot([{ colorant: 'black', label: 'Black', levelPercent: level, state: 'ok' }], 100), sources },
+        partials: [],
+      }),
+    });
+    const poll = async (poller: Poller, next: number, from: PrinterSnapshot['sources'] = ['snmp', 'ledm']) => {
+      level = next;
+      sources = from;
+      fakeNow += 1000;
+      await poller.pollOne('p1');
+    };
+    const first = start();
+    await poll(first, 5);
+    await poll(first, 90, ['snmp']); // fallback readings must not count
+    await poll(first, 90, ['snmp']);
+    await poll(first, 100);          // candidate
+    expect(changes()).toEqual([]);
+    const second = start();
+    expect(second.backfillSupplyChanges()).toBe(0);
+    await poll(second, 100);         // confirms across the restart
+    await poll(second, 100);
+    expect(changes()).toMatchObject([{ changedAt: 1_004_000, levelBefore: 5, levelAfter: 100 }]);
   });
 
   it('does NOT advance lastSeenAt when the snapshot is offline', async () => {

@@ -12,6 +12,7 @@ and a REST API.
     inkjets like the ENVY line where SNMP lies about levels
   - **IPP** — covers printers that speak nothing else (e.g. Canon SELPHY)
 - Persists all readings and detected cartridge replacements to SQLite indefinitely
+- Detects cartridge swaps across offline gaps, ignoring one-reading glitches
 - Exports complete history for one or more printers using resumable pagination
 - Summarizes page counts over any window, by local day or month, in one request
 - Summarizes supply levels and cartridge changes, with pages printed per cartridge
@@ -130,7 +131,7 @@ Find IDs with `GET /api/printers?includeArchived=true`, then call
   Unknown IDs return `404` with `missingPrinterIds`; no partial export is returned.
 - `from` / `to`: optional nonnegative integer Unix timestamps in **milliseconds**.
   `from` is inclusive; `to` is exclusive. When both are supplied, `from < to`.
-  Applied to snapshot `takenAt` and cartridge event `changedAt`. Omit both to
+  Applied to snapshot `takenAt` and legacy cartridge event `changedAt`. Omit both to
   retrieve the entire stored history.
 - `limit`: optional integer 1–1000, default 500, **per history array per page**.
   This bounds each response, not the total export size.
@@ -149,7 +150,8 @@ single selected printer:
 
 `printers` contains all stored printer metadata (including SNMP community and
 archive timestamp). `snapshots` contains all stored reading fields. `supplyEvents`
-contains all detected cartridge replacement records. Null counters mean the printer
+contains the legacy cartridge replacement records. These are kept but no longer
+added to; current cartridge changes come from `POST /api/printers/supplies`. Null counters mean the printer
 did not supply that value; page counts are cumulative readings, not interval usage.
 
 For subsequent pages, send **only** the returned cursor and optionally a page size:
@@ -203,6 +205,11 @@ It returns `{ from, to, bucket, timeZone, printers }`. Each printer has
 
 - Only readings with at least one supply that has a label and a numeric level
   count toward `observations`, `firstAt` and `lastAt`. Other entries are skipped.
+- Supplies are grouped by cartridge: `label` is `Black`, `Cyan`, `Magenta`,
+  `Yellow`, `Tri-color` or `Photo` according to the colorant, whatever label the
+  adapter reported, and the reported label for any other supply.
+- For a printer that has ever been read through LEDM, readings without LEDM are
+  ignored (they are SNMP fallbacks, which can be wrong).
 - Each supply is `{ label, colorant, firstPercent, latestPercent, lowestPercent,
   readingAt, periods? }`. `readingAt` is when `latestPercent` was last observed.
 - With a bucket, `periods` lists `{ period, lastPercent, minPercent }` for every
@@ -211,15 +218,29 @@ It returns `{ from, to, bucket, timeZone, printers }`. Each printer has
   line can mean no data. Both values are `null` before the supply first appears.
 - `changes` lists detected cartridge replacements in the window, oldest first:
   `{ supplyLabel, changedAt, pageCountAtChange, pagesSincePreviousChange,
-  daysSincePreviousChange }`. The previous change of the same label may be before
-  the window. The "since" values are `null` without a previous change, and pages
-  is also `null` when either page count is missing.
+  daysSincePreviousChange, levelBefore, levelAfter }`. The previous change of the
+  same label may be before the window. The "since" values are `null` without a
+  previous change, and pages is also `null` when either page count is missing or
+  the counter went backwards.
+
+### How cartridge changes are detected
+
+A reading at least 20 points above the baseline (the median of up to 5 readings
+since the last change; the higher of the middle two for an even number) is a
+change if the next reading is within 10 points of it, or is also at least 20
+above the baseline. Otherwise it is discarded as a glitch. A change is therefore
+recorded one reading after it happens, dated at the first new reading. Offline
+periods and missing levels are skipped, so a swap made during one is still found.
+Changes are stored in the `supply_changes` table. At startup, the stored history
+of any printer with no recorded changes is scanned.
 
 ## Adapter precedence
 
 When multiple adapters succeed for the same printer, the orchestrator merges
 their snapshots with precedence: **LEDM > SNMP > IPP**. Empty supplies arrays
-don't clobber non-empty ones. The HP ENVY 6000 is the motivating case: SNMP
+don't clobber non-empty ones. If a printer's higher-precedence adapter fails on a
+poll (say LEDM times out), that reading is stored with no supplies instead of
+taking them from a lower one. The HP ENVY 6000 is the motivating case: SNMP
 returns `0%` for all its inks (consumer-model firmware quirk), but LEDM returns
 the real numbers.
 

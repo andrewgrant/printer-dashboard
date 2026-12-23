@@ -58,7 +58,7 @@ const ENDPOINTS: Endpoint[] = [
   {
     method: 'POST',
     path: '/api/printers/export',
-    summary: 'Export all stored metadata, readings, and cartridge replacement events for selected active or archived printers. Append snapshots and supplyEvents from each page until nextCursor is null. History is retained indefinitely.',
+    summary: 'Export all stored metadata, readings, and legacy cartridge replacement events (no longer added to; see /api/printers/supplies) for selected active or archived printers. Append snapshots and supplyEvents from each page until nextCursor is null. History is retained indefinitely.',
     params: [
       { name: 'printerIds', where: 'body', type: 'string[]', notes: 'First request: 1–100 IDs from GET /api/printers?includeArchived=true. Duplicates are collapsed.' },
       { name: 'from / to', where: 'body', type: 'number?', notes: 'First request: optional Unix milliseconds, from inclusive and to exclusive; from must be less than to. Omit for all history.' },
@@ -101,7 +101,7 @@ curl -X POST http://localhost:3101/api/printers/export \\
   {
     method: 'POST',
     path: '/api/printers/supplies',
-    summary: 'Summarize supply levels and cartridge changes, including pages printed per cartridge, for selected active or archived printers over any window. Computed on the server, so a year of readings needs one request.',
+    summary: 'Summarize supply levels and cartridge changes, including pages printed per cartridge, for selected active or archived printers over any window. Supplies are grouped by cartridge (Black, Cyan, Magenta, Yellow, Tri-color, Photo, else the reported label), and SNMP fallback readings of LEDM printers are ignored. A change is a rise of 20+ points over the recent median that the next reading confirms; offline gaps are skipped. Computed on the server, so a year of readings needs one request.',
     params: [
       { name: 'printerIds', where: 'body', type: 'string[]', notes: '1–100 IDs from GET /api/printers?includeArchived=true. Duplicates are collapsed.' },
       { name: 'from / to', where: 'body', type: 'number?', notes: 'Optional Unix milliseconds, from inclusive and to exclusive; from must be less than to. Omit for all history.' },
@@ -109,7 +109,7 @@ curl -X POST http://localhost:3101/api/printers/export \\
       { name: 'timeZone', where: 'body', type: 'string?', notes: 'IANA zone for day and month boundaries, such as America/New_York. Default UTC.' },
     ],
     responses: [
-      { code: 200, notes: '{ from, to, bucket, timeZone, printers: [{ printerId, name, model, archivedAt, observations, firstAt, lastAt, supplies, changes }] }. supplies are { label, colorant, firstPercent, latestPercent, lowestPercent, readingAt, periods? } with periods of { period, lastPercent, minPercent }. changes are { supplyLabel, changedAt, pageCountAtChange, pagesSincePreviousChange, daysSincePreviousChange }, oldest first; the previous change may be before the window.' },
+      { code: 200, notes: '{ from, to, bucket, timeZone, printers: [{ printerId, name, model, archivedAt, observations, firstAt, lastAt, supplies, changes }] }. supplies are { label, colorant, firstPercent, latestPercent, lowestPercent, readingAt, periods? } with periods of { period, lastPercent, minPercent }. changes are { supplyLabel, changedAt, pageCountAtChange, pagesSincePreviousChange, daysSincePreviousChange, levelBefore, levelAfter }, oldest first; the previous change may be before the window.' },
       { code: 400, notes: 'Invalid request, window, bucket, or time zone' },
       { code: 404, notes: '{ error, missingPrinterIds }; unknown IDs fail the entire request' },
     ],

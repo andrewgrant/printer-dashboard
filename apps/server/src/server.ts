@@ -68,6 +68,7 @@ export async function buildApp(): Promise<{ app: Awaited<ReturnType<typeof Fasti
 async function main(): Promise<void> {
   const { app, poller, cfg } = await buildApp();
   try {
+    poller.backfillSupplyChanges();
     await app.listen({ host: '0.0.0.0', port: PORT });
     poller.start();
     app.log.info(`printer-dashboard listening on http://0.0.0.0:${PORT}`);

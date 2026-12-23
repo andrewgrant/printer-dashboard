@@ -48,8 +48,15 @@ export async function fetchPartials(
   return Promise.all(adapters.map((a) => a.fetch(ip, opts)));
 }
 
-/** Merge partials by precedence. Higher priority overrides lower. */
-export function mergePartials(partials: readonly PartialSnapshot[]): PrinterSnapshot {
+/**
+ * Merge partials by precedence. Higher priority overrides lower. Supplies are left
+ * empty, not taken from a lower source, when a higher configured adapter failed:
+ * lower sources label supplies differently and can report wrong levels.
+ */
+export function mergePartials(
+  partials: readonly PartialSnapshot[],
+  configured: readonly AdapterName[] = [],
+): PrinterSnapshot {
   // Sort ascending by priority, so later writes in the loop win.
   const ordered = [...partials]
     .filter((p) => p.ok)
@@ -73,6 +80,12 @@ export function mergePartials(partials: readonly PartialSnapshot[]): PrinterSnap
     if (p.pageCountColor !== undefined) snap.pageCountColor = p.pageCountColor;
     if (p.pageCountMono !== undefined) snap.pageCountMono = p.pageCountMono;
     if (p.supplies !== undefined && p.supplies.length > 0) snap.supplies = p.supplies;
+  }
+
+  const supplier = [...ordered].reverse().find((p) => p.supplies !== undefined && p.supplies.length > 0);
+  if (supplier && partials.some((p) => !p.ok && configured.includes(p.adapter)
+    && SOURCE_PRIORITY[p.adapter] > SOURCE_PRIORITY[supplier.adapter])) {
+    snap.supplies = [];
   }
 
   if (ordered.length === 0) {
@@ -107,5 +120,5 @@ export async function runAdapters(
     };
   }
   const partials = await fetchPartials(ip, names, opts);
-  return { snapshot: mergePartials(partials), partials };
+  return { snapshot: mergePartials(partials, names), partials };
 }

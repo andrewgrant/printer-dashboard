@@ -30,6 +30,8 @@ describe('supply summary', () => {
     }
   });
   afterEach(async () => { await app.close(); db.close(); });
+  const change = (printerId: string, supplyKey: string, iso: string, pageCountAtChange: number | null) =>
+    repo.insertSupplyChanges(printerId, [{ supplyKey, changedAt: at(iso), pageCountAtChange, levelBefore: 5, levelAfter: 100 }]);
   const request = (payload: unknown) => app.inject({ method: 'POST', url: '/api/printers/supplies', payload: payload as object });
 
   it('reports first, latest and lowest levels, skips invalid entries and respects the window', async () => {
@@ -96,13 +98,15 @@ describe('supply summary', () => {
   });
 
   it('measures each change from the previous one of the same label, even before the window', async () => {
-    repo.insertSupplyEvent('p1', 'Black', at('2026-01-01T00:00:00Z'), 100);
-    repo.insertSupplyEvent('p1', 'Cyan', at('2026-05-02T00:00:00Z'), 500);   // no previous Cyan
-    repo.insertSupplyEvent('p1', 'Black', at('2026-05-11T06:00:00Z'), 450);
-    repo.insertSupplyEvent('p1', 'Black', at('2026-05-12T06:00:00Z'), null); // current count missing
-    repo.insertSupplyEvent('p1', 'Black', at('2026-05-13T06:00:00Z'), 470);  // previous count missing
-    repo.insertSupplyEvent('p1', 'Black', at('2026-07-01T00:00:00Z'), 900);  // after the window
-    repo.insertSupplyEvent('p2', 'Cyan', at('2026-04-01T00:00:00Z'), 1);     // another printer
+    change('p1', 'Black', '2026-01-01T00:00:00Z', 100);
+    change('p1', 'Cyan', '2026-05-02T00:00:00Z', 500);   // no previous Cyan
+    change('p1', 'Black', '2026-05-11T06:00:00Z', 450);
+    change('p1', 'Black', '2026-05-12T06:00:00Z', null); // current count missing
+    change('p1', 'Black', '2026-05-13T06:00:00Z', 470);  // previous count missing
+    change('p1', 'Black', '2026-05-14T06:00:00Z', 12);
+    change('p1', 'Black', '2026-07-01T00:00:00Z', 900);  // after the window
+    change('p2', 'Cyan', '2026-04-01T00:00:00Z', 1);     // another printer
+    repo.insertSupplyEvent('p1', 'Black', at('2026-05-20T00:00:00Z'), 600);  // legacy rows are not reported
     const body = (await request({ printerIds: ['p1'], from: at('2026-05-01T00:00:00Z'), to: at('2026-06-01T00:00:00Z') })).json();
     expect(body.printers[0].changes.map((c: Record<string, unknown>) =>
       [c.supplyLabel, c.pageCountAtChange, c.pagesSincePreviousChange, c.daysSincePreviousChange])).toEqual([
@@ -110,8 +114,24 @@ describe('supply summary', () => {
       ['Black', 450, 350, 130.3],
       ['Black', null, null, 1],
       ['Black', 470, null, 1],
+      ['Black', 12, null, 1],                 // the counter went backwards
     ]);
+    expect(body.printers[0].changes[0]).toMatchObject({ levelBefore: 5, levelAfter: 100 });
     expect(body.printers[0].changes[0].changedAt).toBe(at('2026-05-02T00:00:00Z'));
+  });
+
+  it('groups both label sets under one key and ignores SNMP fallbacks of an LEDM printer', async () => {
+    const snap = (takenAt: number, sources: Array<'snmp' | 'ledm'>, supplies: Supply[]) =>
+      repo.insertSnapshot('p1', { takenAt, status: 'online', supplies, sources });
+    const supply = (colorant: string, label: string, levelPercent: number): Supply => ({ colorant, label, levelPercent, state: 'ok' });
+    snap(1000, ['snmp'], [supply('cyan', 'cyan ink HP 3JA86A', 0)]);
+    snap(2000, ['snmp', 'ledm'], [supply('cyan', 'Cyan', 40), supply('color', 'Tri-color', 30), supply('other', 'Drum', 70)]);
+    snap(3000, ['snmp'], [supply('cyan', 'cyan ink HP 3JA86A', 0)]);
+    snap(4000, ['ledm'], [supply('cyan', 'cyan ink HP 3JA86A', 35), supply('color', 'tri-color ink HP', 25)]);
+    const [p1] = (await request({ printerIds: ['p1'] })).json().printers;
+    expect(p1).toMatchObject({ observations: 2, firstAt: 2000, lastAt: 4000 });
+    expect(p1.supplies.map((s: Record<string, unknown>) => [s.label, s.firstPercent, s.latestPercent, s.lowestPercent]))
+      .toEqual([['Cyan', 40, 35, 35], ['Tri-color', 30, 25, 25], ['Drum', 70, 70, 70]]);
   });
 
   it('rejects bad input and unknown printers', async () => {

@@ -14,6 +14,7 @@ and a REST API.
 - Persists all readings and detected cartridge replacements to SQLite indefinitely
 - Exports complete history for one or more printers using resumable pagination
 - Summarizes page counts over any window, by local day or month, in one request
+- Summarizes supply levels and cartridge changes, with pages printed per cartridge
 - Archiving a printer stops monitoring while preserving its identity and history
 
 ## Stack
@@ -110,6 +111,7 @@ Retention depends on keeping the database files/host directory; disk use grows w
 | `GET` | `/api/printers/:id/snapshots?limit=N` | Snapshot history |
 | `POST` | `/api/printers/export` | Paginated full export for selected printers, including archived printers |
 | `POST` | `/api/printers/usage` | Page-count totals for any window, optionally by local day or month |
+| `POST` | `/api/printers/supplies` | Supply levels and cartridge changes for any window, optionally by local day or month |
 | `POST` | `/api/printers` | Manually add `{ ip, name?, community? }` |
 | `POST` | `/api/printers/:id/poll` | Force a poll |
 | `DELETE` | `/api/printers/:id` | Archive and stop monitoring; preserve all history |
@@ -186,6 +188,32 @@ between consecutive non-null readings and is `null` with fewer than two readings
 A drop counts as a reset and adds no pages. With a bucket, `periods` lists every
 day or month from the first to the last reading, including ones with no pages;
 an increase belongs to the period of the later reading.
+
+## Summarizing supply history
+
+`POST /api/printers/supplies` takes the same body as `/api/printers/usage` and
+summarizes ink/toner levels and cartridge changes on the server:
+
+```json
+{"printerIds": ["printer-id-1"], "from": 1767225600000, "bucket": "month", "timeZone": "America/New_York"}
+```
+
+It returns `{ from, to, bucket, timeZone, printers }`. Each printer has
+`observations`, `firstAt`, `lastAt`, `supplies` and `changes`.
+
+- Only readings with at least one supply that has a label and a numeric level
+  count toward `observations`, `firstAt` and `lastAt`. Other entries are skipped.
+- Each supply is `{ label, colorant, firstPercent, latestPercent, lowestPercent,
+  readingAt, periods? }`. `readingAt` is when `latestPercent` was last observed.
+- With a bucket, `periods` lists `{ period, lastPercent, minPercent }` for every
+  day or month from the printer's first to last reading in the window. **A period
+  with no readings for a supply carries its last known level forward**, so a flat
+  line can mean no data. Both values are `null` before the supply first appears.
+- `changes` lists detected cartridge replacements in the window, oldest first:
+  `{ supplyLabel, changedAt, pageCountAtChange, pagesSincePreviousChange,
+  daysSincePreviousChange }`. The previous change of the same label may be before
+  the window. The "since" values are `null` without a previous change, and pages
+  is also `null` when either page count is missing.
 
 ## Adapter precedence
 

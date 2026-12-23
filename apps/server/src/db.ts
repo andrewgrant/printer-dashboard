@@ -300,6 +300,39 @@ export class Repo {
     })();
   }
 
+  /**
+   * Supply levels and cartridge changes summarized in one pass per printer, so long
+   * windows need no raw export. A "reading" is a snapshot with at least one supply
+   * that has a label and a finite level; other snapshots are ignored.
+   */
+  supplyHistory(query: HistoryQuery, bucket: UsageBucket, timeZone: string) {
+    return this.db.transaction(() => {
+      const printers = query.printerIds.map((id) => this.getPrinter(id, true));
+      const missingPrinterIds = query.printerIds.filter((_, i) => !printers[i]);
+      if (missingPrinterIds.length) return { missingPrinterIds };
+      const label = periodLabeler(bucket, timeZone);
+      const conditions = ['printer_id = ?'];
+      const window: number[] = [];
+      if (query.from !== undefined) { conditions.push('taken_at >= ?'); window.push(query.from); }
+      if (query.to !== undefined) { conditions.push('taken_at < ?'); window.push(query.to); }
+      const snapshots = this.db.prepare(
+        `SELECT taken_at, supplies_json FROM snapshots WHERE ${conditions.join(' AND ')} ORDER BY taken_at, id`,
+      ).raw();
+      const events = this.db.prepare(
+        'SELECT supply_label, changed_at, page_count_at_change FROM supply_events WHERE printer_id = ? ORDER BY changed_at, id',
+      ).raw();
+      const result = (printers as PrinterRow[]).map((printer) => ({
+        printerId: printer.id,
+        name: printer.name,
+        model: printer.model,
+        archivedAt: printer.archivedAt,
+        ...summarizeSupplies(snapshots.iterate(printer.id, ...window) as Iterable<[number, string]>, label),
+        changes: supplyChanges(events.all(printer.id) as Array<[string, number, number | null]>, query),
+      }));
+      return { printers: result };
+    })();
+  }
+
   insertSnapshot(printerId: string, snap: PrinterSnapshot): SnapshotRow {
     const info = this.db
       .prepare(
@@ -406,6 +439,148 @@ function periodRange(label: (time: number) => string, first: number, last: numbe
     if (time >= last) break;
   }
   return labels;
+}
+
+export interface SupplySummary {
+  label: string;
+  colorant: string;
+  firstPercent: number;
+  latestPercent: number;
+  lowestPercent: number;
+  /** When latestPercent was last observed. */
+  readingAt: number;
+  /** Every period from the printer's first to last reading; null before the supply first appears. */
+  periods?: Array<{ period: string; lastPercent: number | null; minPercent: number | null }>;
+}
+
+export interface SupplyChange {
+  supplyLabel: string;
+  changedAt: number;
+  pageCountAtChange: number | null;
+  pagesSincePreviousChange: number | null;
+  daysSincePreviousChange: number | null;
+}
+
+function parseSupplyLevels(json: string): Array<{ label: string; colorant: string; level: number }> {
+  const supplies: unknown = JSON.parse(json);
+  if (!Array.isArray(supplies)) return [];
+  return (supplies as Array<Partial<Supply> | null>).flatMap((s) =>
+    s && typeof s.label === 'string' && s.label && typeof s.levelPercent === 'number' && Number.isFinite(s.levelPercent)
+      ? [{ label: s.label, colorant: s.colorant ?? 'other', level: s.levelPercent }]
+      : []);
+}
+
+/** The first instant after time that has a different label. No day or month is shorter than the step. */
+function nextPeriodStart(label: (time: number) => string, time: number): number {
+  const current = label(time);
+  let low = time;
+  let high = time + 6 * 3600000;
+  while (label(high) === current) { low = high; high += 6 * 3600000; }
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (label(middle) === current) low = middle;
+    else high = middle;
+  }
+  return high;
+}
+
+/**
+ * Readings must be in time order. Levels rarely change, so supplies are only parsed
+ * when the stored JSON differs from the previous row, and period labels are only
+ * computed when a reading crosses into a new period.
+ */
+function summarizeSupplies(rows: Iterable<[number, string]>, label: ((time: number) => string) | null) {
+  const supplies = new Map<string, SupplySummary & { periodMin: number | null }>();
+  const periodLabels: string[] = [];
+  let observations = 0;
+  let firstAt: number | null = null;
+  let lastAt: number | null = null;
+  let previousJson: string | null = null;
+  let parsed: ReturnType<typeof parseSupplyLevels> = [];
+  // What the latest reading contained.
+  let current: ReturnType<typeof parseSupplyLevels> = [];
+  let period = '';
+  let periodEnd = 0;
+
+  const markRead = () => {
+    for (const s of current) supplies.get(s.label)!.readingAt = lastAt!;
+  };
+  const closePeriod = () => {
+    periodLabels.push(period);
+    for (const s of supplies.values()) {
+      s.periods!.push({ period, lastPercent: s.latestPercent, minPercent: s.periodMin ?? s.latestPercent });
+      s.periodMin = null;
+    }
+  };
+
+  for (const [takenAt, json] of rows) {
+    const changed = json !== previousJson;
+    if (changed) {
+      previousJson = json;
+      parsed = parseSupplyLevels(json);
+    }
+    if (!parsed.length) continue;
+    let newPeriod = false;
+    if (label && takenAt >= periodEnd) {
+      newPeriod = true;
+      if (firstAt === null) {
+        period = label(takenAt);
+        periodEnd = nextPeriodStart(label, takenAt);
+      }
+      // Also emits the quiet periods between two readings.
+      while (takenAt >= periodEnd) {
+        closePeriod();
+        period = label(periodEnd);
+        periodEnd = nextPeriodStart(label, periodEnd);
+      }
+    }
+    if (changed || newPeriod) {
+      markRead();
+      current = parsed;
+      for (const { label: name, colorant, level } of parsed) {
+        let s = supplies.get(name);
+        if (!s) {
+          s = { label: name, colorant, firstPercent: level, latestPercent: level, lowestPercent: level, readingAt: takenAt, periodMin: null };
+          if (label) s.periods = periodLabels.map((p) => ({ period: p, lastPercent: null, minPercent: null }));
+          supplies.set(name, s);
+        }
+        s.colorant = colorant;
+        s.latestPercent = level;
+        s.lowestPercent = Math.min(s.lowestPercent, level);
+        s.periodMin = Math.min(s.periodMin ?? level, level);
+      }
+    }
+    firstAt ??= takenAt;
+    lastAt = takenAt;
+    observations++;
+  }
+  markRead();
+  if (label && firstAt !== null) closePeriod();
+  return {
+    observations,
+    firstAt,
+    lastAt,
+    supplies: [...supplies.values()].map(({ periodMin: _, ...s }): SupplySummary => s),
+  };
+}
+
+/** Events must be all of one printer's history, oldest first, so intervals can start before the window. */
+function supplyChanges(events: Array<[string, number, number | null]>, { from, to }: HistoryQuery): SupplyChange[] {
+  const previous = new Map<string, { changedAt: number; pageCount: number | null }>();
+  const changes: SupplyChange[] = [];
+  for (const [supplyLabel, changedAt, pageCount] of events) {
+    const before = previous.get(supplyLabel);
+    previous.set(supplyLabel, { changedAt, pageCount });
+    if ((from !== undefined && changedAt < from) || (to !== undefined && changedAt >= to)) continue;
+    changes.push({
+      supplyLabel,
+      changedAt,
+      pageCountAtChange: pageCount,
+      pagesSincePreviousChange: pageCount === null || before?.pageCount == null ? null : pageCount - before.pageCount,
+      daysSincePreviousChange: before ? Math.round((changedAt - before.changedAt) / 8640000) / 10 : null,
+    });
+  }
+  return changes;
 }
 
 export interface HistoryPosition {
